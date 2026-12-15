@@ -61,6 +61,7 @@
     min-height: 40px;
     word-break: break-all;
     font-family: 'Courier New', monospace;
+    cursor: pointer;
   }
   .formula-buttons {
     display: flex;
@@ -185,7 +186,7 @@
     <div class="calc">
       <div class="display">
         <div class="formula" id="formulaDisplay"></div>
-        <div class="result" id="resultDisplay">0</div>
+        <div class="result" id="resultDisplay" title="Click para copiar">0</div>
       </div>
       <div class="formula-buttons">
         <button class="formula-btn" data-fdisplay="√(a² + b²)" data-feval="sqrt(a^2 + b^2)" data-vars='{"a":3,"b":4}' data-graph="triangle">Pitágoras</button>
@@ -618,6 +619,30 @@
         drawGraph(active.dataset.graph, JSON.parse(active.dataset.vars || '{}'));
       }
     }, 200);
+  });
+
+  // ---- Copy result on click ----
+  let copyTimer;
+  resultDisplay.addEventListener('click', () => {
+    const value = resultDisplay.textContent;
+    if (value === '0' || value === 'Error' || value === 'Copiado') return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(value);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    resultDisplay.textContent = 'Copiado';
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      if (resultDisplay.textContent === 'Copiado') resultDisplay.textContent = value;
+    }, 1000);
   });
 
   updateDisplay();
