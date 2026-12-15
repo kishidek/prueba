@@ -63,6 +63,9 @@
     font-family: 'Courier New', monospace;
     cursor: pointer;
   }
+  .display .result.copied {
+    color: #4ade80;
+  }
   .formula-buttons {
     display: flex;
     gap: 8px;
@@ -639,8 +642,10 @@
       document.body.removeChild(ta);
     }
     resultDisplay.textContent = 'Copiado';
+    resultDisplay.classList.add('copied');
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => {
+      resultDisplay.classList.remove('copied');
       if (resultDisplay.textContent === 'Copiado') resultDisplay.textContent = value;
     }, 1000);
   });
