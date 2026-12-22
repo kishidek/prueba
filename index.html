@@ -180,6 +180,73 @@
     .calc-row { flex-direction: column; align-items: center; }
     .graph-panel { min-height: 280px; }
   }
+
+  /* --- 3D graph controls --- */
+  .graph-header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .graph-mode-btn {
+    padding: 4px 10px;
+    border: none;
+    border-radius: 8px;
+    background: #2a1f4a;
+    color: #b088ff;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .graph-mode-btn:hover { background: #3a2f6a; color: #cc99ff; }
+  .graph-mode-btn.active { background: #4a2dcc; color: #fff; box-shadow: 0 0 12px rgba(74,45,204,0.4); }
+  .graph-3d-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .graph-3d-bar[hidden] { display: none; }
+  .graph-3d-bar label {
+    color: #b088ff;
+    font-family: 'Courier New', monospace;
+    font-size: 14px;
+  }
+  .graph-3d-bar input {
+    flex: 1;
+    min-width: 110px;
+    padding: 8px 10px;
+    border: 1px solid #2a2a3a;
+    border-radius: 8px;
+    background: #12121a;
+    color: #e0e0e0;
+    font-family: 'Courier New', monospace;
+    font-size: 14px;
+    outline: none;
+  }
+  .graph-3d-bar input:focus { border-color: #4a2dcc; }
+  .graph-3d-bar button {
+    padding: 8px 12px;
+    border: none;
+    border-radius: 8px;
+    background: #4a2dcc;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .graph-3d-bar button:hover { background: #5a3ddc; }
+  .graph-3d-bar button.graph-3d-reset { background: #2a2a38; color: #b088ff; }
+  .graph-3d-bar button.graph-3d-reset:hover { background: #3a3a4a; }
+  .graph-3d-error {
+    display: none;
+    color: #ff6666;
+    font-size: 12px;
+    font-family: 'Courier New', monospace;
+    margin-bottom: 8px;
+  }
 </style>
 </head>
 <body>
@@ -225,8 +292,18 @@
     <div class="graph-panel">
       <div class="graph-header">
         <span class="graph-title">Gráfico</span>
-        <span class="graph-formula-label" id="graphFormulaLabel"></span>
+        <div class="graph-header-right">
+          <span class="graph-formula-label" id="graphFormulaLabel"></span>
+          <button class="graph-mode-btn" id="mode3DBtn" title="Graficar una función en 3D">3D</button>
+        </div>
       </div>
+      <div class="graph-3d-bar" id="graph3DBar" hidden>
+        <label for="func3DInput">z =</label>
+        <input id="func3DInput" type="text" value="sin(x)*cos(y)" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off">
+        <button id="func3DPlot">Graficar</button>
+        <button id="func3DReset" class="graph-3d-reset">Reiniciar vista</button>
+      </div>
+      <div class="graph-3d-error" id="func3DError"></div>
       <div class="graph-canvas-wrap">
         <canvas id="graphCanvas"></canvas>
         <div class="graph-placeholder" id="graphPlaceholder">
@@ -301,6 +378,7 @@
     btn.addEventListener('click', () => {
       document.querySelectorAll('.formula-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
+      exit3D();
 
       const displayF = btn.dataset.fdisplay;
       const evalF    = btn.dataset.feval;
@@ -602,6 +680,8 @@
 
   // ---- Keyboard ----
   document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
     if (/^[0-9.]$/.test(e.key)) { insertText(e.key); }
     else if (['+','-','*','/','^'].includes(e.key)) {
       const m = { '*':'×', '/':'÷', '-':'−' };
@@ -617,6 +697,7 @@
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
+      if (mode3D) { draw3D(); return; }
       const active = document.querySelector('.formula-btn.active');
       if (active) {
         drawGraph(active.dataset.graph, JSON.parse(active.dataset.vars || '{}'));
@@ -649,6 +730,386 @@
       if (resultDisplay.textContent === 'Copiado') resultDisplay.textContent = value;
     }, 1000);
   });
+
+  // ---- 3D graph (opción A: render propio en canvas 2D, sin librerías) ----
+  const mode3DBtn   = document.getElementById('mode3DBtn');
+  const graph3DBar  = document.getElementById('graph3DBar');
+  const func3DInput = document.getElementById('func3DInput');
+  const func3DPlot  = document.getElementById('func3DPlot');
+  const func3DReset = document.getElementById('func3DReset');
+  const func3DError = document.getElementById('func3DError');
+
+  const GRID_N = 40;      // celdas por lado (malla 40x40)
+  const DOMAIN = 5;       // x, y ∈ [−5, 5]
+  const AXIS_COLOR = '#555';
+  const DEFAULT_YAW = -0.65;
+  const DEFAULT_PITCH = 0.55;
+
+  let mode3D = false;
+  let yaw = DEFAULT_YAW;
+  let pitch = DEFAULT_PITCH;
+  let func3D = null;      // closure compilado (x, y) => z
+
+  // ---- 3D parser (inicio) ----
+  // Parser propio y seguro: tokenizador + descenso recursivo. Acepta números,
+  // x, y, pi, e, + - * / ^, paréntesis y las funciones sin cos tan sqrt abs
+  // exp ln log. Cualquier otra palabra lanza error. No usa eval ni Function.
+  function compile3D(src) {
+    const s = String(src == null ? '' : src);
+    const FUNCS = {
+      sin: Math.sin, cos: Math.cos, tan: Math.tan,
+      sqrt: Math.sqrt, abs: Math.abs, exp: Math.exp,
+      ln: Math.log, log: Math.log10
+    };
+    let i = 0;
+    function ws() { while (i < s.length && /\s/.test(s[i])) i++; }
+    function fail(msg) { throw new Error(msg); }
+
+    function parseExpr() {
+      let left = parseTerm();
+      for (;;) {
+        ws();
+        const c = s[i];
+        if (c === '+' || c === '-') {
+          i++;
+          const right = parseTerm();
+          const l = left, r = right;
+          left = c === '+' ? (x, y) => l(x, y) + r(x, y) : (x, y) => l(x, y) - r(x, y);
+        } else break;
+      }
+      return left;
+    }
+    function parseTerm() {
+      let left = parseUnary();
+      for (;;) {
+        ws();
+        const c = s[i];
+        if (c === '*' || c === '/') {
+          i++;
+          const right = parseUnary();
+          const l = left, r = right;
+          left = c === '*' ? (x, y) => l(x, y) * r(x, y) : (x, y) => l(x, y) / r(x, y);
+        } else break;
+      }
+      return left;
+    }
+    function parseUnary() {
+      ws();
+      const c = s[i];
+      if (c === '+') { i++; return parseUnary(); }
+      if (c === '-') { i++; const f = parseUnary(); return (x, y) => -f(x, y); }
+      return parsePower();
+    }
+    function parsePower() {
+      const base = parsePrimary();
+      ws();
+      if (s[i] === '^') {
+        i++;
+        const exp = parseUnary();
+        const b = base, e = exp;
+        return (x, y) => Math.pow(b(x, y), e(x, y));
+      }
+      return base;
+    }
+    function parsePrimary() {
+      ws();
+      const c = s[i];
+      if (c === undefined) fail('falta un valor');
+      if (c === '(') {
+        i++;
+        const e = parseExpr();
+        ws();
+        if (s[i] !== ')') fail('falta cerrar paréntesis');
+        i++;
+        return e;
+      }
+      if ((c >= '0' && c <= '9') || c === '.') {
+        const start = i;
+        while (i < s.length && ((s[i] >= '0' && s[i] <= '9') || s[i] === '.')) i++;
+        const num = Number(s.slice(start, i));
+        if (!isFinite(num)) fail('número inválido');
+        return () => num;
+      }
+      if (/[A-Za-z]/.test(c)) {
+        const start = i;
+        while (i < s.length && /[A-Za-z0-9_]/.test(s[i])) i++;
+        const name = s.slice(start, i).toLowerCase();
+        if (name === 'x') return (x) => x;
+        if (name === 'y') return (x, y) => y;
+        if (name === 'pi') return () => Math.PI;
+        if (name === 'e') return () => Math.E;
+        if (Object.prototype.hasOwnProperty.call(FUNCS, name)) {
+          ws();
+          if (s[i] !== '(') fail('falta ( después de ' + name);
+          i++;
+          const arg = parseExpr();
+          ws();
+          if (s[i] !== ')') fail('falta cerrar paréntesis de ' + name);
+          i++;
+          const fn = FUNCS[name];
+          return (x, y) => fn(arg(x, y));
+        }
+        fail('no reconozco «' + name + '»');
+      }
+      fail('carácter inesperado «' + c + '»');
+    }
+
+    const fn = parseExpr();
+    ws();
+    if (i < s.length) fail('sobra «' + s.slice(i) + '»');
+    return fn;
+  }
+  // ---- 3D parser (fin) ----
+
+  // Color por altura: violeta #7a5dff (bajo) → turquesa #44ddbb (alto)
+  function heightColor(t) {
+    const u = Math.max(0, Math.min(1, t));
+    const r = Math.round(122 + (68 - 122) * u);
+    const g = Math.round(93 + (221 - 93) * u);
+    const b = Math.round(255 + (187 - 255) * u);
+    return 'rgb(' + r + ',' + g + ',' + b + ')';
+  }
+
+  function draw3D() {
+    if (!func3D) return;
+    graphPlaceholder.style.display = 'none';
+    const { w, h } = resizeCanvas();
+    const ctx = graphCanvas.getContext('2d');
+    const dpr = devicePixelRatio;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const N = GRID_N;
+    const step = (2 * DOMAIN) / N;
+
+    // Muestreo de la superficie; NaN/∞ se descartan (huecos)
+    const zs = [];
+    let zmin = Infinity, zmax = -Infinity;
+    for (let i = 0; i <= N; i++) {
+      zs[i] = [];
+      for (let j = 0; j <= N; j++) {
+        const x = -DOMAIN + i * step;
+        const y = -DOMAIN + j * step;
+        let z;
+        try { z = func3D(x, y); } catch (err) { z = NaN; }
+        if (typeof z !== 'number' || !isFinite(z)) z = NaN;
+        zs[i][j] = z;
+        if (!isNaN(z)) { if (z < zmin) zmin = z; if (z > zmax) zmax = z; }
+      }
+    }
+
+    if (!isFinite(zmin)) {
+      ctx.fillStyle = '#888';
+      ctx.font = '14px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('La función no da valores en el dominio', w / 2, h / 2);
+      return;
+    }
+
+    const zMid = (zmin + zmax) / 2;
+    const zHalf = Math.max((zmax - zmin) / 2, 1e-6);
+    const cyw = Math.cos(yaw), syw = Math.sin(yaw);
+    const cpt = Math.cos(pitch), spt = Math.sin(pitch);
+    const CAM = 5;
+    const Z_HALF = 0.6;   // media altura normalizada de la superficie y del eje z
+    const MARGIN = 20;    // margen en px: nada del gráfico toca el borde del canvas
+
+    // Proyección en unidades (sin escalar ni centrar): sirve para medir cuánto
+    // ocupa la escena y recién después encuadrarla en el canvas.
+    function projectUnit(xn, yn, zn) {
+      const x1 = xn * cyw - yn * syw;
+      const y1 = xn * syw + yn * cyw;
+      const y2 = y1 * cpt - zn * spt;
+      const z2 = y1 * spt + zn * cpt;
+      const persp = CAM / (CAM + y2);
+      return { ux: x1 * persp, uy: -z2 * persp, depth: y2 };
+    }
+
+    // Encuadre: superficie y ejes viven dentro de la caja
+    // [-1,1]×[-1,1]×[-Z_HALF,Z_HALF]. Proyecto sus 8 esquinas, mido la caja
+    // envolvente y elijo escala + centro para que entre entera con margen.
+    // (Antes la escala era fija, Math.min(w,h)*0.40, y el dibujo se salía.)
+    let uMinX = Infinity, uMaxX = -Infinity, uMinY = Infinity, uMaxY = -Infinity;
+    for (const bx of [-1, 1]) {
+      for (const by of [-1, 1]) {
+        for (const bz of [-Z_HALF, Z_HALF]) {
+          const p = projectUnit(bx, by, bz);
+          if (p.ux < uMinX) uMinX = p.ux;
+          if (p.ux > uMaxX) uMaxX = p.ux;
+          if (p.uy < uMinY) uMinY = p.uy;
+          if (p.uy > uMaxY) uMaxY = p.uy;
+        }
+      }
+    }
+    const scale = Math.min(
+      Math.max(w - 2 * MARGIN, 1) / Math.max(uMaxX - uMinX, 1e-6),
+      Math.max(h - 2 * MARGIN, 1) / Math.max(uMaxY - uMinY, 1e-6)
+    );
+    const ox = w / 2 - ((uMinX + uMaxX) / 2) * scale;
+    const oy = h / 2 - ((uMinY + uMaxY) / 2) * scale;
+
+    function project(xn, yn, zn) {
+      const p = projectUnit(xn, yn, zn);
+      return { sx: ox + p.ux * scale, sy: oy + p.uy * scale, depth: p.depth };
+    }
+    function normZ(z) { return ((z - zMid) / zHalf) * Z_HALF; }
+
+    // Ejes (detrás de la superficie)
+    const zBase = -Z_HALF;
+    ctx.strokeStyle = AXIS_COLOR;
+    ctx.lineWidth = 1.5;
+    const axisLines = [
+      [[-1, -1, zBase], [1, -1, zBase]],   // x
+      [[-1, -1, zBase], [-1, 1, zBase]],   // y
+      [[-1, -1, zBase], [-1, -1, Z_HALF]]  // z
+    ];
+    for (const seg of axisLines) {
+      const pa = project(seg[0][0], seg[0][1], seg[0][2]);
+      const pb = project(seg[1][0], seg[1][1], seg[1][2]);
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pb.sx, pb.sy);
+      ctx.stroke();
+    }
+
+    // Caras (cuadriláteros) con su profundidad media
+    const quads = [];
+    for (let i = 0; i < N; i++) {
+      for (let j = 0; j < N; j++) {
+        const z00 = zs[i][j], z10 = zs[i + 1][j], z11 = zs[i + 1][j + 1], z01 = zs[i][j + 1];
+        if (isNaN(z00) || isNaN(z10) || isNaN(z11) || isNaN(z01)) continue;
+        const x0 = -DOMAIN + i * step, x1 = x0 + step;
+        const y0 = -DOMAIN + j * step, y1 = y0 + step;
+        const p00 = project(x0 / DOMAIN, y0 / DOMAIN, normZ(z00));
+        const p10 = project(x1 / DOMAIN, y0 / DOMAIN, normZ(z10));
+        const p11 = project(x1 / DOMAIN, y1 / DOMAIN, normZ(z11));
+        const p01 = project(x0 / DOMAIN, y1 / DOMAIN, normZ(z01));
+        quads.push({
+          pts: [p00, p10, p11, p01],
+          zAvg: (z00 + z10 + z11 + z01) / 4,
+          depth: (p00.depth + p10.depth + p11.depth + p01.depth) / 4
+        });
+      }
+    }
+
+    // Painter's algorithm: de atrás hacia adelante
+    quads.sort((a, b) => b.depth - a.depth);
+
+    const zRange = (zmax - zmin) || 1;
+    for (const q of quads) {
+      ctx.fillStyle = heightColor((q.zAvg - zmin) / zRange);
+      ctx.beginPath();
+      ctx.moveTo(q.pts[0].sx, q.pts[0].sy);
+      ctx.lineTo(q.pts[1].sx, q.pts[1].sy);
+      ctx.lineTo(q.pts[2].sx, q.pts[2].sy);
+      ctx.lineTo(q.pts[3].sx, q.pts[3].sy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(15,15,19,0.35)';
+      ctx.lineWidth = 0.5;
+      ctx.stroke();
+    }
+
+    // Etiquetas de los ejes: al final de cada eje, corridas hacia afuera del
+    // gráfico, con contorno oscuro para que se lean sobre la superficie.
+    const axisOrigin = project(-1, -1, zBase);
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(18,18,26,0.9)';
+    function axisLabel(text, end) {
+      let dx = end.sx - axisOrigin.sx;
+      let dy = end.sy - axisOrigin.sy;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      dx = (dx / len) * 16;
+      dy = (dy / len) * 16;
+      const tx = Math.max(10, Math.min(w - 10, end.sx + dx));
+      const ty = Math.max(10, Math.min(h - 10, end.sy + dy));
+      ctx.strokeText(text, tx, ty);
+      ctx.fillStyle = '#ffcc44';
+      ctx.fillText(text, tx, ty);
+    }
+    axisLabel('x', project(1, -1, zBase));
+    axisLabel('y', project(-1, 1, zBase));
+    axisLabel('z', project(-1, -1, Z_HALF));
+  }
+
+  function plot3D() {
+    const src = (func3DInput.value || '').trim() || 'sin(x)*cos(y)';
+    let compiled;
+    try {
+      compiled = compile3D(src);
+    } catch (err) {
+      func3DError.textContent = 'Función inválida: ' + err.message;
+      func3DError.style.display = 'block';
+      return;
+    }
+    func3D = compiled;
+    func3DError.textContent = '';
+    func3DError.style.display = 'none';
+    graphLabel.textContent = 'z = ' + src;
+    draw3D();
+  }
+
+  function enter3D() {
+    mode3D = true;
+    mode3DBtn.classList.add('active');
+    graph3DBar.hidden = false;
+    graphCanvas.style.touchAction = 'none';
+    document.querySelectorAll('.formula-btn').forEach(b => b.classList.remove('active'));
+    plot3D();
+  }
+
+  function exit3D() {
+    mode3D = false;
+    mode3DBtn.classList.remove('active');
+    graph3DBar.hidden = true;
+    graphCanvas.style.touchAction = '';
+    func3DError.style.display = 'none';
+    if (!document.querySelector('.formula-btn.active')) {
+      const ctx = graphCanvas.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, graphCanvas.width, graphCanvas.height);
+      graphPlaceholder.style.display = '';
+      graphLabel.textContent = '';
+    }
+  }
+
+  mode3DBtn.addEventListener('click', () => { if (mode3D) exit3D(); else enter3D(); });
+  func3DPlot.addEventListener('click', () => { if (!mode3D) enter3D(); else plot3D(); });
+  func3DReset.addEventListener('click', () => {
+    yaw = DEFAULT_YAW;
+    pitch = DEFAULT_PITCH;
+    if (mode3D) draw3D();
+  });
+  func3DInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); if (!mode3D) enter3D(); else plot3D(); }
+  });
+
+  // Arrastrar para girar (mouse y táctil)
+  let drag3D = false, dragX = 0, dragY = 0;
+  graphCanvas.addEventListener('pointerdown', (e) => {
+    if (!mode3D) return;
+    drag3D = true;
+    dragX = e.clientX;
+    dragY = e.clientY;
+    if (graphCanvas.setPointerCapture) graphCanvas.setPointerCapture(e.pointerId);
+  });
+  graphCanvas.addEventListener('pointermove', (e) => {
+    if (!drag3D || !mode3D) return;
+    const dx = e.clientX - dragX;
+    const dy = e.clientY - dragY;
+    dragX = e.clientX;
+    dragY = e.clientY;
+    yaw += dx * 0.01;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch + dy * 0.01));
+    draw3D();
+  });
+  function endDrag3D() { drag3D = false; }
+  graphCanvas.addEventListener('pointerup', endDrag3D);
+  graphCanvas.addEventListener('pointercancel', endDrag3D);
 
   updateDisplay();
 </script>
