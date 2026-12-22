@@ -909,31 +909,60 @@
 
     const zMid = (zmin + zmax) / 2;
     const zHalf = Math.max((zmax - zmin) / 2, 1e-6);
-    const scale = Math.min(w, h) * 0.40;
-    const ox = w / 2;
-    const oy = h / 2;
     const cyw = Math.cos(yaw), syw = Math.sin(yaw);
     const cpt = Math.cos(pitch), spt = Math.sin(pitch);
     const CAM = 5;
+    const Z_HALF = 0.6;   // media altura normalizada de la superficie y del eje z
+    const MARGIN = 20;    // margen en px: nada del gráfico toca el borde del canvas
 
-    function project(xn, yn, zn) {
+    // Proyección en unidades (sin escalar ni centrar): sirve para medir cuánto
+    // ocupa la escena y recién después encuadrarla en el canvas.
+    function projectUnit(xn, yn, zn) {
       const x1 = xn * cyw - yn * syw;
       const y1 = xn * syw + yn * cyw;
       const y2 = y1 * cpt - zn * spt;
       const z2 = y1 * spt + zn * cpt;
       const persp = CAM / (CAM + y2);
-      return { sx: ox + x1 * scale * persp, sy: oy - z2 * scale * persp, depth: y2 };
+      return { ux: x1 * persp, uy: -z2 * persp, depth: y2 };
     }
-    function normZ(z) { return ((z - zMid) / zHalf) * 0.6; }
+
+    // Encuadre: superficie y ejes viven dentro de la caja
+    // [-1,1]×[-1,1]×[-Z_HALF,Z_HALF]. Proyecto sus 8 esquinas, mido la caja
+    // envolvente y elijo escala + centro para que entre entera con margen.
+    // (Antes la escala era fija, Math.min(w,h)*0.40, y el dibujo se salía.)
+    let uMinX = Infinity, uMaxX = -Infinity, uMinY = Infinity, uMaxY = -Infinity;
+    for (const bx of [-1, 1]) {
+      for (const by of [-1, 1]) {
+        for (const bz of [-Z_HALF, Z_HALF]) {
+          const p = projectUnit(bx, by, bz);
+          if (p.ux < uMinX) uMinX = p.ux;
+          if (p.ux > uMaxX) uMaxX = p.ux;
+          if (p.uy < uMinY) uMinY = p.uy;
+          if (p.uy > uMaxY) uMaxY = p.uy;
+        }
+      }
+    }
+    const scale = Math.min(
+      Math.max(w - 2 * MARGIN, 1) / Math.max(uMaxX - uMinX, 1e-6),
+      Math.max(h - 2 * MARGIN, 1) / Math.max(uMaxY - uMinY, 1e-6)
+    );
+    const ox = w / 2 - ((uMinX + uMaxX) / 2) * scale;
+    const oy = h / 2 - ((uMinY + uMaxY) / 2) * scale;
+
+    function project(xn, yn, zn) {
+      const p = projectUnit(xn, yn, zn);
+      return { sx: ox + p.ux * scale, sy: oy + p.uy * scale, depth: p.depth };
+    }
+    function normZ(z) { return ((z - zMid) / zHalf) * Z_HALF; }
 
     // Ejes (detrás de la superficie)
-    const zBase = -0.6;
+    const zBase = -Z_HALF;
     ctx.strokeStyle = AXIS_COLOR;
     ctx.lineWidth = 1.5;
     const axisLines = [
       [[-1, -1, zBase], [1, -1, zBase]],   // x
       [[-1, -1, zBase], [-1, 1, zBase]],   // y
-      [[-1, -1, zBase], [-1, -1, 0.6]]     // z
+      [[-1, -1, zBase], [-1, -1, Z_HALF]]  // z
     ];
     for (const seg of axisLines) {
       const pa = project(seg[0][0], seg[0][1], seg[0][2]);
@@ -982,17 +1011,29 @@
       ctx.stroke();
     }
 
-    // Etiquetas de los ejes
-    ctx.font = 'bold 13px monospace';
-    ctx.fillStyle = '#ffcc44';
+    // Etiquetas de los ejes: al final de cada eje, corridas hacia afuera del
+    // gráfico, con contorno oscuro para que se lean sobre la superficie.
+    const axisOrigin = project(-1, -1, zBase);
+    ctx.font = 'bold 14px monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const lx = project(1, -1, zBase);
-    ctx.fillText('x', lx.sx + 12, lx.sy);
-    const ly = project(-1, 1, zBase);
-    ctx.fillText('y', ly.sx, ly.sy + 14);
-    const lz = project(-1, -1, 0.6);
-    ctx.fillText('z', lz.sx - 12, lz.sy);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(18,18,26,0.9)';
+    function axisLabel(text, end) {
+      let dx = end.sx - axisOrigin.sx;
+      let dy = end.sy - axisOrigin.sy;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      dx = (dx / len) * 16;
+      dy = (dy / len) * 16;
+      const tx = Math.max(10, Math.min(w - 10, end.sx + dx));
+      const ty = Math.max(10, Math.min(h - 10, end.sy + dy));
+      ctx.strokeText(text, tx, ty);
+      ctx.fillStyle = '#ffcc44';
+      ctx.fillText(text, tx, ty);
+    }
+    axisLabel('x', project(1, -1, zBase));
+    axisLabel('y', project(-1, 1, zBase));
+    axisLabel('z', project(-1, -1, Z_HALF));
   }
 
   function plot3D() {
